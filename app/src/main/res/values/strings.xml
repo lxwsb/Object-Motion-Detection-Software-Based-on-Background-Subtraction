@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">OpenCVTest</string>
+    <string name="motion_detected">Motion Detected!</string>
+    <string name="detected_item">检测到物体</string>
+</resources>

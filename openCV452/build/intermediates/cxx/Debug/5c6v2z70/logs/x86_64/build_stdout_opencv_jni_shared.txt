@@ -1,0 +1,2 @@
+ninja: Entering directory `D:\code\OpenCVTest\openCV452\.cxx\Debug\5c6v2z70\x86_64'
+ninja: no work to do.

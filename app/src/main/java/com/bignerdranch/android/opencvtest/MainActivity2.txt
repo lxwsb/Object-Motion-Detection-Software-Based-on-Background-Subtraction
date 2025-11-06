@@ -1,0 +1,214 @@
+/**
+物体运动检测（不带注释）
+**/
+package com.bignerdranch.android.opencvtest;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.Image;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.util.Log;
+import android.view.View;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.OptIn;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ExperimentalGetImage;
+import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.camera.view.PreviewView;
+
+import com.google.common.util.concurrent.ListenableFuture;
+
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import org.opencv.android.OpenCVLoader;
+import org.opencv.android.Utils;
+import org.opencv.core.Core;
+import org.opencv.core.Mat;
+import org.opencv.imgproc.Imgproc;
+
+public class MainActivity extends AppCompatActivity {
+
+    private PreviewView viewFinder;
+    private TextView movementText;
+    private ExecutorService cameraExecutor;
+    private Mat previousGrayMat = null;
+    private static final int MOVEMENT_THRESHOLD = 5000; // 运动检测阈值
+    private Handler handler = new Handler();
+    private boolean isFirstFrame = true; // 添加标志位
+    private int warmupFrames = 5; // 预热帧数
+
+    static {
+        if (!OpenCVLoader.initDebug()) {
+            Log.d("OpenCV", "OpenCV not loaded");
+        } else {
+            Log.d("OpenCV", "OpenCV loaded");
+        }
+    }
+
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        viewFinder = findViewById(R.id.viewFinder);
+        movementText = findViewById(R.id.movementText);
+        movementText.setVisibility(View.GONE); // 初始化时隐藏
+
+        // Request camera permissions
+        if (allPermissionsGranted()) {
+            startCamera();
+        } else {
+            ActivityCompat.requestPermissions(this, getRequiredPermissions(), REQUEST_CODE_PERMISSIONS);
+        }
+
+        cameraExecutor = Executors.newSingleThreadExecutor();
+    }
+
+    private void startCamera() {
+        ListenableFuture<ProcessCameraProvider> cameraProviderFuture = ProcessCameraProvider.getInstance(this);
+
+        cameraProviderFuture.addListener(() -> {
+            try {
+                ProcessCameraProvider cameraProvider = cameraProviderFuture.get();
+
+                // Preview
+                Preview preview = new Preview.Builder().build();
+                preview.setSurfaceProvider(viewFinder.getSurfaceProvider());
+
+                // Image analysis
+                ImageAnalysis imageAnalysis = new ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build();
+
+                imageAnalysis.setAnalyzer(cameraExecutor, new ImageAnalysis.Analyzer() {
+                    @Override
+                    @ExperimentalGetImage
+                    public void analyze(@NonNull ImageProxy imageProxy) {
+                        Image mediaImage = imageProxy.getImage();
+                        if (mediaImage != null) {
+                            Bitmap bitmap = ImageUtils.yuvToRgb(mediaImage);
+                            if (bitmap != null) {
+                                Mat mat = new Mat();
+                                Utils.bitmapToMat(bitmap, mat);
+                                Imgproc.cvtColor(mat, mat, Imgproc.COLOR_RGBA2GRAY);
+
+                                if (isFirstFrame) {
+                                    previousGrayMat = mat.clone(); // 初始化 previousGrayMat
+                                    isFirstFrame = false;
+                                } else {
+                                    if (warmupFrames > 0) {
+                                        warmupFrames--;
+                                        previousGrayMat.release();
+                                        previousGrayMat = mat.clone();  // 在预热阶段更新 previousGrayMat
+                                    } else {
+                                        Mat diff = new Mat();
+                                        Core.absdiff(previousGrayMat, mat, diff);
+                                        Imgproc.threshold(diff, diff, 25, 255, Imgproc.THRESH_BINARY);
+
+                                        int nonZeroPixels = Core.countNonZero(diff);
+                                        if (nonZeroPixels > MOVEMENT_THRESHOLD) {
+                                            showMovementDetected();
+
+                                        }
+                                        diff.release();
+                                        previousGrayMat.release();
+                                    }
+                                    previousGrayMat = mat.clone();
+                                }
+                                bitmap.recycle();
+                                mat.release(); // 释放当前帧的 Mat
+                            }
+                        }
+                        imageProxy.close();
+                    }
+                });
+
+                // Select back camera as a default
+                CameraSelector cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA;
+
+                try {
+                    // Unbind use cases before rebinding
+                    cameraProvider.unbindAll();
+
+                    // Bind use cases to camera
+                    cameraProvider.bindToLifecycle(
+                            this,
+                            cameraSelector,
+                            preview,
+                            imageAnalysis);
+
+                } catch (Exception e) {
+                    Log.e(TAG, "Binding failed", e);
+                }
+
+            } catch (ExecutionException | InterruptedException e) {
+                Log.e(TAG, "Error during camera setup", e);
+            }
+        }, ContextCompat.getMainExecutor(this));
+    }
+
+    private void showMovementDetected() {
+        handler.post(() -> {
+            movementText.setVisibility(View.VISIBLE);
+            handler.postDelayed(() -> movementText.setVisibility(View.GONE), 2000);
+        });
+    }
+
+
+    private String[] getRequiredPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return new String[]{Manifest.permission.CAMERA};
+        } else {
+            return new String[]{Manifest.permission.CAMERA, Manifest.permission.WRITE_EXTERNAL_STORAGE};
+        }
+    }
+
+
+    private boolean allPermissionsGranted() {
+        for (String permission : getRequiredPermissions()) {
+            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CODE_PERMISSIONS) {
+            if (allPermissionsGranted()) {
+                startCamera();
+            } else {
+                Toast.makeText(this, "Permissions not granted by the user.", Toast.LENGTH_SHORT).show();
+                finish();
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        cameraExecutor.shutdown();
+        if (previousGrayMat != null) previousGrayMat.release();
+    }
+
+
+    private static final String TAG = "CameraXApp";
+    private static final int REQUEST_CODE_PERMISSIONS = 10;
+}

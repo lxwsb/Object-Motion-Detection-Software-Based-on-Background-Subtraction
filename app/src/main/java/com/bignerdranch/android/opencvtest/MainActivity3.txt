@@ -1,0 +1,255 @@
+/**
+物体运动检测（带注释）
+**/
+package com.bignerdranch.android.opencvtest;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.Image;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.util.Log;
+import android.view.View;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ExperimentalGetImage;
+import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.camera.view.PreviewView;
+
+import com.google.common.util.concurrent.ListenableFuture;
+
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import org.opencv.android.OpenCVLoader;
+import org.opencv.android.Utils;
+import org.opencv.core.Core;
+import org.opencv.core.Mat;
+import org.opencv.imgproc.Imgproc;
+
+public class MainActivity extends AppCompatActivity {
+
+    private PreviewView viewFinder; // 预览视图，用于显示相机画面
+    private TextView movementText; // 显示运动检测结果的文本视图
+    private ExecutorService cameraExecutor; // 用于执行相机相关任务的线程池
+    private Mat previousGrayMat = null; // 存储上一帧灰度图像的 Mat 对象
+    private static final int MOVEMENT_THRESHOLD = 5000; // 运动检测阈值
+    private final Handler handler = new Handler(); // 用于在主线程中更新 UI
+    private boolean isFirstFrame = true; // 标志是否是第一帧
+    private int warmupFrames = 5; // 预热帧数，用于稳定检测
+
+    static {
+        // 加载 OpenCV 库
+        if (!OpenCVLoader.initDebug()) {
+            Log.d("OpenCV", "OpenCV not loaded");
+        } else {
+            Log.d("OpenCV", "OpenCV loaded");
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        // 初始化视图
+        viewFinder = findViewById(R.id.viewFinder);
+        movementText = findViewById(R.id.movementText);
+        movementText.setVisibility(View.GONE); // 初始化时隐藏文本视图
+
+        // 检查权限
+        if (allPermissionsGranted()) {
+            startCamera(); // 如果权限已授予，启动相机
+        } else {
+            ActivityCompat.requestPermissions(this, getRequiredPermissions(), REQUEST_CODE_PERMISSIONS); // 请求权限
+        }
+
+        // 创建线程池，用于执行相机相关任务
+        cameraExecutor = Executors.newSingleThreadExecutor();
+    }
+
+    /**
+     * 启动相机并设置预览和图像分析
+     */
+    private void startCamera() {
+        // 获取相机提供者
+        ListenableFuture<ProcessCameraProvider> cameraProviderFuture = ProcessCameraProvider.getInstance(this);
+
+        cameraProviderFuture.addListener(() -> {
+            try {
+                // 获取相机提供者实例
+                ProcessCameraProvider cameraProvider = cameraProviderFuture.get();
+
+                // 构建预览用例
+                Preview preview = new Preview.Builder().build();
+                preview.setSurfaceProvider(viewFinder.getSurfaceProvider());
+
+                // 构建图像分析用例
+                ImageAnalysis imageAnalysis = new ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST) // 设置缓冲策略
+                        .build();
+
+                // 设置图像分析器
+                imageAnalysis.setAnalyzer(cameraExecutor, new ImageAnalysis.Analyzer() {
+                    @Override
+                    @ExperimentalGetImage
+                    public void analyze(@NonNull ImageProxy imageProxy) {
+                        // 获取图像
+                        Image mediaImage = imageProxy.getImage();
+                        if (mediaImage != null) {
+                            // 将 YUV 图像转换为 RGB Bitmap
+                            Bitmap bitmap = ImageUtils.yuvToRgb(mediaImage);
+                            if (bitmap != null) {
+                                // 将 Bitmap 转换为 OpenCV 的 Mat 对象
+                                Mat mat = new Mat();
+                                Utils.bitmapToMat(bitmap, mat);
+                                // 转换为灰度图像
+                                Imgproc.cvtColor(mat, mat, Imgproc.COLOR_RGBA2GRAY);
+
+                                if (isFirstFrame) {
+                                    // 如果是第一帧，初始化 previousGrayMat
+                                    previousGrayMat = mat.clone();
+                                    isFirstFrame = false;
+                                } else {
+                                    if (warmupFrames > 0) {
+                                        // 预热阶段，更新 previousGrayMat
+                                        warmupFrames--;
+                                        previousGrayMat.release();
+                                        previousGrayMat = mat.clone();
+                                    } else {
+                                        // 计算帧差
+                                        Mat diff = new Mat();
+                                        Core.absdiff(previousGrayMat, mat, diff);
+                                        // 应用阈值处理
+                                        Imgproc.threshold(diff, diff, 25, 255, Imgproc.THRESH_BINARY);
+
+                                        // 计算非零像素数量
+                                        int nonZeroPixels = Core.countNonZero(diff);
+                                        if (nonZeroPixels > MOVEMENT_THRESHOLD) {
+                                            // 如果非零像素超过阈值，显示运动检测结果
+                                            showMovementDetected();
+                                        }
+                                        // 释放 Mat 对象
+                                        diff.release();
+                                        previousGrayMat.release();
+                                    }
+                                    // 更新 previousGrayMat
+                                    previousGrayMat = mat.clone();
+                                }
+                                // 回收资源
+                                bitmap.recycle();
+                                mat.release();
+                            }
+                        }
+                        // 关闭图像代理
+                        imageProxy.close();
+                    }
+                });
+
+                // 选择后置摄像头
+                CameraSelector cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA;
+
+                try {
+                    // 解绑之前的所有用例
+                    cameraProvider.unbindAll();
+
+                    // 绑定新的用例到相机生命周期
+                    cameraProvider.bindToLifecycle(
+                            this,
+                            cameraSelector,
+                            preview,
+                            imageAnalysis);
+
+                } catch (Exception e) {
+                    Log.e(TAG, "Binding failed", e); // 捕获并记录绑定错误
+                }
+
+            } catch (ExecutionException | InterruptedException e) {
+                Log.e(TAG, "Error during camera setup", e); // 捕获并记录相机设置错误
+            }
+        }, ContextCompat.getMainExecutor(this));
+    }
+
+    /**
+     * 显示运动检测结果
+     */
+    private void showMovementDetected() {
+        handler.post(() -> {
+            // 在主线程中更新 UI
+            movementText.setVisibility(View.VISIBLE);
+            // 2 秒后隐藏文本视图
+            handler.postDelayed(() -> movementText.setVisibility(View.GONE), 2000);
+        });
+    }
+
+    /**
+     * 获取所需的权限
+     * @return 权限数组
+     */
+    private String[] getRequiredPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Android 13 及以上只需相机权限
+            return new String[]{Manifest.permission.CAMERA};
+        } else {
+            // 低于 Android 13 需要相机和写入外部存储权限
+            return new String[]{Manifest.permission.CAMERA, Manifest.permission.WRITE_EXTERNAL_STORAGE};
+        }
+    }
+
+    /**
+     * 检查所有所需权限是否已授予
+     * @return 如果所有权限都已授予，返回 true；否则返回 false
+     */
+    private boolean allPermissionsGranted() {
+        for (String permission : getRequiredPermissions()) {
+            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+                return false; // 如果有任何权限未授予，返回 false
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 处理权限请求结果
+     * @param requestCode 请求码
+     * @param permissions 权限数组
+     * @param grantResults 授权结果数组
+     */
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CODE_PERMISSIONS) {
+            if (allPermissionsGranted()) {
+                startCamera(); // 如果权限已授予，启动相机
+            } else {
+                Toast.makeText(this, "Permissions not granted by the user.", Toast.LENGTH_SHORT).show();
+                finish(); // 如果权限未授予，显示提示并关闭活动
+            }
+        }
+    }
+
+    /**
+     * 活动销毁时，关闭线程池并释放资源
+     */
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        cameraExecutor.shutdown(); // 关闭线程池
+        if (previousGrayMat != null) previousGrayMat.release(); // 释放 Mat 对象
+    }
+
+    private static final String TAG = "CameraXApp"; // 日志标签
+    private static final int REQUEST_CODE_PERMISSIONS = 10; // 权限请求码
+}

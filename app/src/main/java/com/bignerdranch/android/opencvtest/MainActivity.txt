@@ -1,0 +1,230 @@
+/**
+物体运动检测（最初版）
+**/
+package com.bignerdranch.android.opencvtest;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.Image;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.util.Log;
+import android.view.View;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.OptIn;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ExperimentalGetImage;
+import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
+import com.bignerdranch.android.opencvtest.databinding.ActivityMainBinding;
+import com.google.common.util.concurrent.ListenableFuture;
+
+import org.opencv.android.OpenCVLoader;
+import org.opencv.core.Core;
+import org.opencv.core.Mat;
+import org.opencv.imgproc.Imgproc;
+import org.opencv.video.BackgroundSubtractorMOG2;
+
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends AppCompatActivity {
+    // 初始化OpenCV
+    static {
+        if (!OpenCVLoader.initDebug()) {
+            Log.d("OpenCV", "OpenCV not loaded");
+        } else {
+            Log.d("OpenCV", "OpenCV loaded");
+        }
+    }
+
+    private ActivityMainBinding viewBinding;
+    private ExecutorService cameraExecutor;
+
+    private Mat previousGrayMat = null;
+    private static final int MOVEMENT_THRESHOLD = 5000; // 运动检测阈值
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        viewBinding = ActivityMainBinding.inflate(getLayoutInflater());
+        setContentView(viewBinding.getRoot());
+
+        // Request camera permissions
+        if (allPermissionsGranted()) {
+            startCamera();
+        } else {
+            ActivityCompat.requestPermissions(
+                    this, getRequiredPermissions(), REQUEST_CODE_PERMISSIONS);
+        }
+
+        cameraExecutor = Executors.newSingleThreadExecutor();
+    }
+
+    private void startCamera() {
+        ListenableFuture<ProcessCameraProvider> cameraProviderFuture = ProcessCameraProvider.getInstance(this);
+
+        cameraProviderFuture.addListener(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ProcessCameraProvider cameraProvider = cameraProviderFuture.get();
+
+                    // 预览
+                    Preview preview = new Preview.Builder().build();
+                    preview.setSurfaceProvider(viewBinding.viewFinder.getSurfaceProvider());
+
+                    // 图像分析
+                    ImageAnalysis imageAnalysis = new ImageAnalysis.Builder().build();
+                    imageAnalysis.setAnalyzer(cameraExecutor, new ImageAnalysis.Analyzer() {
+                        @Override
+                        @ExperimentalGetImage
+                        public void analyze(@NonNull ImageProxy image) {
+                            // 将 ImageProxy 转换为 Mat
+                            Mat mat = convertImageProxyToMat(image);
+
+                            // 如果转换失败，直接返回
+                            if (mat == null || mat.empty()) {
+                                image.close();
+                                return;
+                            }
+
+                            Mat grayMat = new Mat();
+                            Imgproc.cvtColor(mat, grayMat, Imgproc.COLOR_RGB2GRAY);
+
+                            // Frame difference method
+                            if (previousGrayMat != null) {
+                                Mat diffMat = new Mat();
+                                Core.absdiff(previousGrayMat, grayMat, diffMat);
+                                Imgproc.threshold(diffMat, diffMat, 25, 255, Imgproc.THRESH_BINARY);
+                                int movement = Core.countNonZero(diffMat);
+
+                                if (movement > MOVEMENT_THRESHOLD) {
+                                    runOnUiThread(() -> showMovementDetected());
+                                }
+
+                                diffMat.release(); // 释放资源
+                                previousGrayMat.release(); // 释放资源
+                            }
+
+                            previousGrayMat = grayMat.clone();
+                            mat.release();
+                            grayMat.release();
+                            image.close();
+                        }
+                    });
+
+                    // 默认选择后置摄像头
+                    CameraSelector cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA;
+
+                    try {
+                        cameraProvider.unbindAll();
+
+                        cameraProvider.bindToLifecycle(
+                                MainActivity.this,
+                                cameraSelector,
+                                preview,
+                                imageAnalysis
+                        );
+
+                    } catch (Exception exc) {
+                        Log.e(TAG, "Use case binding failed", exc);
+                    }
+
+                } catch (ExecutionException | InterruptedException e) {
+                    e.printStackTrace();
+                }
+            }
+        }, ContextCompat.getMainExecutor(this));
+    }
+
+
+    @ExperimentalGetImage
+    private Mat convertImageProxyToMat(ImageProxy image) {
+        Image mediaImage = image.getImage();
+        if (mediaImage == null) {
+            Log.e(TAG, "mediaImage is null");
+            return null;
+        }
+
+        Bitmap bitmap = ImageUtils.yuvToRgb(mediaImage);
+        if (bitmap == null) {
+            Log.e(TAG, "bitmap is null");
+            return null;
+        }
+
+        Mat mat = new Mat();
+        org.opencv.android.Utils.bitmapToMat(bitmap, mat);
+        bitmap.recycle(); // 重要：释放 Bitmap 资源
+        return mat;
+    }
+
+
+    private void showMovementDetected() {
+        runOnUiThread(() -> {
+            TextView movementText = findViewById(R.id.movementText);
+            movementText.setVisibility(View.VISIBLE);
+            new Handler().postDelayed(() -> movementText.setVisibility(View.GONE), 2000);
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        cameraExecutor.shutdown();
+        if (previousGrayMat != null) {
+            previousGrayMat.release();
+        }
+    }
+
+    private static final String TAG = "CameraXApp";
+    private static final int REQUEST_CODE_PERMISSIONS = 10;
+
+    private static String[] getRequiredPermissions() {
+        int targetSdkVersion = Build.VERSION.SDK_INT;
+        if (targetSdkVersion <= Build.VERSION_CODES.P) {
+            return new String[]{
+                    Manifest.permission.CAMERA,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+            };
+        } else {
+            return new String[]{
+                    Manifest.permission.CAMERA
+            };
+        }
+    }
+
+    private boolean allPermissionsGranted() {
+        for (String permission : getRequiredPermissions()) {
+            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CODE_PERMISSIONS) {
+            if (allPermissionsGranted()) {
+                startCamera();
+            } else {
+                Toast.makeText(this, "Permissions not granted by the user.", Toast.LENGTH_SHORT).show();
+                finish();
+            }
+        }
+    }
+}

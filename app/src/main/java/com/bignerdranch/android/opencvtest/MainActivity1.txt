@@ -1,0 +1,353 @@
+/**
+物体运动检测（最初版）+录制视频
+录制视频存在bug
+**/
+package com.bignerdranch.android.opencvtest;
+
+import android.Manifest;
+import android.content.ContentValues;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.Image;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.Log;
+import android.view.View;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ExperimentalGetImage;
+import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.video.MediaStoreOutputOptions;
+import androidx.camera.video.Quality;
+import androidx.camera.video.QualitySelector;
+import androidx.camera.video.Recorder;
+import androidx.camera.video.Recording;
+import androidx.camera.video.VideoCapture;
+import androidx.camera.video.VideoRecordEvent;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
+import com.bignerdranch.android.opencvtest.databinding.ActivityMainBinding;
+import com.google.common.util.concurrent.ListenableFuture;
+
+import org.opencv.android.OpenCVLoader;
+import org.opencv.core.Core;
+import org.opencv.core.Mat;
+import org.opencv.imgproc.Imgproc;
+
+import java.text.SimpleDateFormat;
+import java.util.Locale;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends AppCompatActivity {
+    // 初始化OpenCV
+    static {
+        if (!OpenCVLoader.initDebug()) {
+            Log.d("OpenCV", "OpenCV not loaded");
+        } else {
+            Log.d("OpenCV", "OpenCV loaded");
+        }
+    }
+
+    private ActivityMainBinding viewBinding;
+    private ExecutorService cameraExecutor;
+    private VideoCapture<Recorder> videoCapture; // VideoCapture用例，用于视频录制
+    private Recording recording; // 当前的录制会话
+    private static final String FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"; // 文件名格式
+    private Mat previousGrayMat = null;
+    private static final int MOVEMENT_THRESHOLD = 5000; // 运动检测阈值
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        viewBinding = ActivityMainBinding.inflate(getLayoutInflater());
+        setContentView(viewBinding.getRoot());
+
+        // Request camera permissions
+        if (allPermissionsGranted()) {
+            startCamera();
+        } else {
+            ActivityCompat.requestPermissions(
+                    this, getRequiredPermissions(), REQUEST_CODE_PERMISSIONS);
+        }
+
+        cameraExecutor = Executors.newSingleThreadExecutor();
+    }
+
+    private void startCamera() {
+        ListenableFuture<ProcessCameraProvider> cameraProviderFuture = ProcessCameraProvider.getInstance(this);
+
+        cameraProviderFuture.addListener(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ProcessCameraProvider cameraProvider = cameraProviderFuture.get();
+
+                    // 预览
+                    Preview preview = new Preview.Builder().build();
+                    preview.setSurfaceProvider(viewBinding.viewFinder.getSurfaceProvider());
+
+                    // 图像分析
+                    ImageAnalysis imageAnalysis = new ImageAnalysis.Builder().build();
+                    imageAnalysis.setAnalyzer(cameraExecutor, new ImageAnalysis.Analyzer() {
+                        @Override
+                        @ExperimentalGetImage
+                        public void analyze(@NonNull ImageProxy image) {
+
+                            if (recording != null) {
+                                image.close();
+                                return;
+                            }
+
+                            // 将 ImageProxy 转换为 Mat
+                            Mat mat = convertImageProxyToMat(image);
+
+                            // 如果转换失败，直接返回
+                            if (mat == null || mat.empty()) {
+                                image.close();
+                                return;
+                            }
+
+                            Mat grayMat = new Mat();
+                            Imgproc.cvtColor(mat, grayMat, Imgproc.COLOR_RGB2GRAY);
+
+                            // Frame difference method
+                            if (previousGrayMat != null) {
+                                Mat diffMat = new Mat();
+                                Core.absdiff(previousGrayMat, grayMat, diffMat);
+                                Imgproc.threshold(diffMat, diffMat, 25, 255, Imgproc.THRESH_BINARY);
+                                int movement = Core.countNonZero(diffMat);
+
+                                if (movement > MOVEMENT_THRESHOLD) {
+                                    runOnUiThread(MainActivity.this::showMovementDetected);
+                                }
+
+                                diffMat.release(); // 释放资源
+                                previousGrayMat.release(); // 释放资源
+                            }
+
+                            previousGrayMat = grayMat.clone();
+                            mat.release();
+                            grayMat.release();
+                            image.close();
+                        }
+                    });
+
+                    // 创建Recorder，设置视频质量
+                    Recorder recorder = new Recorder.Builder()
+                            .setQualitySelector(QualitySelector.from(Quality.HIGHEST))
+                            .build();
+
+                    // 创建VideoCapture用例
+                    videoCapture = VideoCapture.withOutput(recorder);
+
+                    // 默认选择后置摄像头
+                    CameraSelector cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA;
+
+                    try {
+                        cameraProvider.unbindAll();
+
+                        cameraProvider.bindToLifecycle(
+                                MainActivity.this,
+                                cameraSelector,
+                                videoCapture,
+                                imageAnalysis
+                        );
+
+                    } catch (Exception exc) {
+                        Log.e(TAG, "Use case binding failed", exc);
+                    }
+
+                } catch (ExecutionException | InterruptedException e) {
+                    e.printStackTrace();
+                }
+            }
+        }, ContextCompat.getMainExecutor(this));
+    }
+
+
+    @ExperimentalGetImage
+    private Mat convertImageProxyToMat(ImageProxy image) {
+        Image mediaImage = image.getImage();
+        if (mediaImage == null) {
+            Log.e(TAG, "mediaImage is null");
+            return null;
+        }
+
+        Bitmap bitmap = ImageUtils.yuvToRgb(mediaImage);
+        if (bitmap == null) {
+            Log.e(TAG, "bitmap is null");
+            return null;
+        }
+
+        Mat mat = new Mat();
+        org.opencv.android.Utils.bitmapToMat(bitmap, mat);
+        bitmap.recycle(); // 重要：释放 Bitmap 资源
+        return mat;
+    }
+
+    private void showMovementDetected() {
+        runOnUiThread(() -> {
+            TextView movementText = findViewById(R.id.movementText);
+            movementText.setVisibility(View.VISIBLE);
+            new Handler().postDelayed(() -> movementText.setVisibility(View.GONE), 2000);
+            captureVideo();
+        });
+    }
+
+    /**
+     * 捕获视频
+     */
+    public void captureVideo() {
+        if (videoCapture == null) {
+            return; // 如果VideoCapture未初始化，直接返回
+        }
+
+        if (recording != null) {
+            // 如果正在录制，停止当前录制会话
+            recording.stop();
+            recording = null;
+            return;
+        }
+
+        // 创建时间戳命名的文件名
+        String name = new SimpleDateFormat(FILENAME_FORMAT, Locale.US)
+                .format(System.currentTimeMillis());
+        ContentValues contentValues = new ContentValues();
+        contentValues.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        contentValues.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+        // 对于Android 10及以上，指定视频保存的相对路径
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+            contentValues.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CameraX-Video");
+        }
+
+        // 创建MediaStore输出选项
+        MediaStoreOutputOptions mediaStoreOutputOptions = new MediaStoreOutputOptions.Builder(
+                getContentResolver(),
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(contentValues).build();
+
+        // 定义视频录制事件处理逻辑
+        androidx.core.util.Consumer<VideoRecordEvent> videoRecordEventConsumer = new androidx.core.util.Consumer<VideoRecordEvent>() {
+            @Override
+            public void accept(VideoRecordEvent recordEvent) {
+                handleVideoRecordEvent(recordEvent); // 处理视频录制事件
+            }
+        };
+
+        // 检查音频录制权限
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+
+        // 准备录制并启用音频
+        recording = videoCapture.getOutput()
+                .prepareRecording(this, mediaStoreOutputOptions)
+                .withAudioEnabled()
+                .start(ContextCompat.getMainExecutor(this), videoRecordEventConsumer);
+
+        // 10秒后自动停止录制
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (recording != null) {
+                    recording.stop(); // 停止录制
+                    recording = null;
+                }
+            }
+        }, 10000); // 10000毫秒=10秒
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        cameraExecutor.shutdown();
+        if (previousGrayMat != null) {
+            previousGrayMat.release();
+        }
+    }
+
+    private static final String TAG = "CameraXApp";
+    private static final int REQUEST_CODE_PERMISSIONS = 10;
+
+    private static String[] getRequiredPermissions() {
+        int targetSdkVersion = Build.VERSION.SDK_INT;
+        if (targetSdkVersion <= Build.VERSION_CODES.P) {
+            return new String[]{
+                    Manifest.permission.CAMERA,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+            };
+        } else {
+            return new String[]{
+                    Manifest.permission.CAMERA
+            };
+        }
+    }
+
+    private boolean allPermissionsGranted() {
+        for (String permission : getRequiredPermissions()) {
+            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void handleVideoRecordEvent(VideoRecordEvent event) {
+        if (event instanceof VideoRecordEvent.Start) {
+            // 如果是开始录制事件，更新按钮文本
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+//                    recordButton.setText("Recording"); // 设置按钮文本为"Recording"
+                }
+            });
+        } else if (event instanceof VideoRecordEvent.Finalize) {
+            // 如果是录制完成事件
+            VideoRecordEvent.Finalize finalizeEvent = (VideoRecordEvent.Finalize) event;
+            if (!finalizeEvent.hasError()) {
+                // 如果没有错误，显示成功消息
+                String msg = "Video capture succeeded: " + finalizeEvent.getOutputResults().getOutputUri();
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                Log.d(TAG, msg);
+            } else {
+                // 如果有错误，记录错误日志
+                recording.close();
+                recording = null;
+                Log.e(TAG, "Video capture ends with error: " + finalizeEvent.getError());
+            }
+            // 更新按钮文本为"Start Recording"
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+//                    recordButton.setText("Start Recording");
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CODE_PERMISSIONS) {
+            if (allPermissionsGranted()) {
+                startCamera();
+            } else {
+                Toast.makeText(this, "Permissions not granted by the user.", Toast.LENGTH_SHORT).show();
+                finish();
+            }
+        }
+    }
+}
